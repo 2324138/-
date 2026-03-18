@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Advanced AR Physics</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/cannon.js/0.6.2/cannon.min.js"></script>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; }
+        #bgVideo { position: absolute; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); z-index: 1; }
+        /* 增加少許模糊感，令 3D 物體喺前面更突出，或模擬物體喺人後 */
+        canvas { position: absolute; top: 0; left: 0; z-index: 2; }
+    </style>
+</head>
+<body>
+    <video id="bgVideo" autoplay playsinline></video>
+
+    <script>
+        const videoElement = document.getElementById('bgVideo');
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        document.body.appendChild(renderer.domElement);
+
+        // 物理世界
+        const world = new CANNON.World();
+        world.gravity.set(0, -9.8, 0);
+
+        // 地板 (透明但接收陰影)
+        const groundBody = new CANNON.Body({ mass: 0, shape: new CANNON.Plane() });
+        groundBody.quaternion.setFromAxisAngle(new CANNON.Vec3(1, 0, 0), -Math.PI / 2);
+        groundBody.position.y = -4;
+        world.addBody(groundBody);
+
+        const groundMesh = new THREE.Mesh(new THREE.PlaneGeometry(50, 50), new THREE.ShadowMaterial({opacity: 0.4}));
+        groundMesh.rotation.x = -Math.PI / 2;
+        groundMesh.position.y = -4;
+        groundMesh.receiveShadow = true;
+        scene.add(groundMesh);
+
+        // 方塊
+        let currentSize = 1.5;
+        const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+        const boxMat = new THREE.MeshNormalMaterial({ transparent: true, opacity: 0.9 });
+        const boxMesh = new THREE.Mesh(boxGeo, boxMat);
+        boxMesh.castShadow = true;
+        scene.add(boxMesh);
+
+        const boxBody = new CANNON.Body({ mass: 2, shape: new CANNON.Box(new CANNON.Vec3(0.5, 0.5, 0.5)) });
+        boxBody.position.set(0, 0, -2); // 預設放喺稍微後方
+        world.addBody(boxBody);
+
+        camera.position.z = 8;
+
+        const light = new THREE.PointLight(0xffffff, 1);
+        light.position.set(5, 5, 5);
+        light.castShadow = true;
+        scene.add(light);
+
+        // 手勢邏輯變數
+        let grabState = { left: false, right: false };
+        let prevPalmPos = { x: 0, y: 0 };
+
+        const hands = new Hands({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` });
+        hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.8 });
+
+        hands.onResults((results) => {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const hls = results.multiHandLandmarks;
+                const canvasW = window.innerWidth;
+                
+                // 判斷抓取 (手指捏合)
+                hls.forEach((landmarks, index) => {
+                    const isRight = results.multiHandedness[index].label === 'Right';
+                    const thumb = landmarks[4];
+                    const indexF = landmarks[8];
+                    const dist = Math.hypot(thumb.x - indexF.x, thumb.y - indexF.y);
+                    const handPos = { x: (0.5 - indexF.x) * 12, y: (0.5 - indexF.y) * 12 };
+
+                    // 1. 真實拿取：手指捏合且距離方塊近
+                    if (dist < 0.05 && Math.hypot(handPos.x - boxBody.position.x, handPos.y - boxBody.position.y) < 2) {
+                        boxBody.position.set(handPos.x, handPos.y, boxBody.position.z);
+                        boxBody.velocity.set(0, 0, 0);
+                        if (isRight) grabState.right = true; else grabState.left = true;
+                    } else {
+                        if (isRight) grabState.right = false; else grabState.left = false;
+                        
+                        // 2. 撥走邏輯 (Swipe)
+                        const palm = landmarks[9]; // 掌心
+                        const vx = (palm.x - prevPalmPos.x);
+                        if (Math.abs(vx) > 0.05) {
+                            boxBody.applyImpulse(new CANNON.Vec3(vx * 500, 0, 0), boxBody.position);
+                        }
+                        prevPalmPos = { x: palm.x, y: palm.y };
+                    }
+                });
+
+                // 3. 雙手拉扯縮放 (最細 10% 螢幕)
+                if (hls.length === 2 && grabState.left && grabState.right) {
+                    const d = Math.hypot(hls[0][8].x - hls[1][8].x, hls[0][8].y - hls[1][8].y);
+                    const minScale = 0.1 * (canvasW / 100); 
+                    const targetScale = Math.max(minScale, d * 15);
+                    boxMesh.scale.set(targetScale, targetScale, targetScale);
+                    boxBody.shapes[0].halfExtents.set(targetScale/2, targetScale/2, targetScale/2);
+                    boxBody.updateBoundingRadius();
+                }
+            }
+        });
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => { await hands.send({ image: videoElement }); },
+            width: 1280, height: 720
+        });
+        cameraUtils.start();
+
+        function animate() {
+            requestAnimationFrame(animate);
+            world.step(1/60);
+            boxMesh.position.copy(boxBody.position);
+            boxMesh.quaternion.copy(boxBody.quaternion);
+            
+            // 限制唔好跌出畫面底
+            if (boxBody.position.y < -4) {
+                boxBody.position.y = -4;
+                boxBody.velocity.y *= -0.5; // 彈地
+            }
+
+            renderer.render(scene, camera);
+        }
+        animate();
+    </script>
+</body>
+</html>
